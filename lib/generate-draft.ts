@@ -62,6 +62,7 @@ export type GeneratedDraft = {
   subject: string;
   altSubjects: string[];
   preheader: string;
+  openingLine: string;
   bodyHtml: string; // main body only; the fixed opening and closing lines are added by the caller
   sources: Reference[];
   metaDescription: string;
@@ -73,15 +74,16 @@ export type GeneratedDraft = {
 const SUBMIT = {
   name: "submit_draft",
   description: "Submit the finished newsletter draft. Call this exactly once, at the end, after researching.",
-  strict: true,
+  strict: true as const,
   input_schema: {
     type: "object" as const,
     additionalProperties: false,
-    required: ["subject", "alt_subjects", "preheader", "body_html", "sources", "meta_description", "keywords", "writer_notes"],
+    required: ["subject", "alt_subjects", "preheader", "opening_line", "body_html", "sources", "meta_description", "keywords", "writer_notes"],
     properties: {
       subject: { type: "string", description: "Starts with 'Pack Leader: '. Under 60 characters in total." },
       alt_subjects: { type: "array", items: { type: "string" }, description: "Three alternative subject lines, same rules." },
       preheader: { type: "string", description: "Inbox preview text, 40–100 characters, adds to the subject rather than repeating it." },
+      opening_line: { type: "string", description: "One friendly opening sentence that comes before the headline, plain text, owner to owner." },
       body_html: {
         type: "string",
         description:
@@ -132,11 +134,77 @@ SEO for the web version of the email:
 When done, call submit_draft once with the finished draft.`;
 }
 
-export async function generateDraft(p: Problem, tone: string, notes: string): Promise<GeneratedDraft> {
-  const ideaDomains = p.references.map((r) => hostname(r.url)).filter(Boolean);
-  const allowed = Array.from(new Set([...ideaDomains, ...TRUSTED_DOMAINS])).slice(0, 64);
-  const phrases = splitPhrases(p.searchPhrases);
+// One Claude conversation that researches on the allowed sites and ends by
+// calling the given submit tool. Returns the tool input and every URL that
+// actually came back from search, so citations can be checked against it.
+async function runClaude(opts: {
+  system: string;
+  brief: string;
+  tool: { name: string; description: string; strict: true; input_schema: Record<string, unknown> & { type: "object" } };
+  allowed: string[];
+  searches: number;
+  knownUrls: string[];
+}): Promise<{ input: Record<string, unknown>; seenUrls: Set<string> }> {
+  // Trim stray spaces or line breaks a pasted key can pick up.
+  const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY?.trim() });
+  const messages: Anthropic.Beta.BetaMessageParam[] = [{ role: "user", content: opts.brief }];
+  const seenUrls = new Set(opts.knownUrls);
+  const tools: Anthropic.Beta.BetaToolUnion[] = [opts.tool as Anthropic.Beta.BetaTool];
+  if (opts.searches > 0) tools.unshift({ type: "web_search_20260209", name: "web_search", max_uses: opts.searches, allowed_domains: opts.allowed });
 
+  for (let turn = 0; turn < 4; turn++) {
+    const response = await client.beta.messages.create({
+      model: "claude-opus-5-5",
+      max_tokens: 16000,
+      betas: ["server-side-fallback-2026-07-01"],
+      fallbacks: "default",
+      output_config: { effort: "medium" },
+      system: opts.system,
+      tools,
+      messages,
+    });
+    if (response.stop_reason === "refusal") throw new Error("Claude declined this request. Try different instructions.");
+    for (const block of response.content) {
+      if (block.type === "web_search_tool_result" && Array.isArray(block.content)) {
+        for (const r of block.content) if (r.type === "web_search_result") seenUrls.add(r.url);
+      }
+    }
+    const submit = response.content.find((b): b is Anthropic.Beta.BetaToolUseBlock => b.type === "tool_use" && b.name === opts.tool.name);
+    if (submit) return { input: submit.input as Record<string, unknown>, seenUrls };
+    messages.push({ role: "assistant", content: response.content });
+    if (response.stop_reason === "pause_turn") continue;
+    messages.push({ role: "user", content: `Please call ${opts.tool.name} now with the finished result.` });
+  }
+  throw new Error("Claude didn’t finish. Try again.");
+}
+
+const allowedFor = (p: Problem) => Array.from(new Set([...p.references.map((r) => hostname(r.url)).filter(Boolean), ...TRUSTED_DOMAINS])).slice(0, 64);
+const okHost = (allowed: string[], u: string) => allowed.some((dom) => hostname(u) === dom || hostname(u).endsWith(`.${dom}`));
+
+type RawDraft = {
+  subject: string; alt_subjects: string[]; preheader: string; opening_line: string; body_html: string;
+  sources: { label: string; url: string; used_for: string }[]; meta_description: string; keywords: string[]; writer_notes: string;
+};
+
+function toDraft(d: RawDraft, seenUrls: Set<string>, allowed: string[]): GeneratedDraft {
+  const kept = d.sources.filter((s) => seenUrls.has(s.url) && okHost(allowed, s.url));
+  return {
+    subject: d.subject.startsWith("Pack Leader:") ? d.subject : `Pack Leader: ${d.subject}`,
+    altSubjects: d.alt_subjects.slice(0, 3),
+    preheader: d.preheader,
+    openingLine: d.opening_line,
+    bodyHtml: d.body_html,
+    sources: kept.map((s) => ({ label: s.used_for ? `${s.label} (supports: ${s.used_for})` : s.label, url: s.url })),
+    metaDescription: d.meta_description,
+    keywords: d.keywords,
+    writerNotes: d.writer_notes,
+    droppedSources: d.sources.length - kept.length,
+  };
+}
+
+export async function generateDraft(p: Problem, tone: string, notes: string): Promise<GeneratedDraft> {
+  const allowed = allowedFor(p);
+  const phrases = splitPhrases(p.searchPhrases);
   const brief = [
     `Subject line idea: ${p.title}`,
     p.overlooked && `What owners aren't paying attention to: ${p.overlooked}`,
@@ -151,57 +219,65 @@ export async function generateDraft(p: Problem, tone: string, notes: string): Pr
   ]
     .filter(Boolean)
     .join("\n\n");
+  const { input, seenUrls } = await runClaude({ system: systemPrompt(), brief, tool: SUBMIT, allowed, searches: 6, knownUrls: p.references.map((r) => r.url) });
+  return toDraft(input as RawDraft, seenUrls, allowed);
+}
 
-  // Trim stray spaces or line breaks a pasted key can pick up.
-  const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY?.trim() });
-  const messages: Anthropic.Beta.BetaMessageParam[] = [{ role: "user", content: brief }];
-  const seenUrls = new Set(p.references.map((r) => r.url));
+// The draft as it stands, written out for Claude.
+type CurrentDraft = { subject: string; preheader: string; openingLine: string; bodyHtml: string; sources: Reference[] };
+const draftText = (d: CurrentDraft) =>
+  `Subject: ${d.subject}\nPreheader: ${d.preheader}\nOpening line: ${d.openingLine}\n\nBody HTML:\n${d.bodyHtml}\n\nSources:\n${d.sources.map((s) => `- ${s.label}: ${s.url}`).join("\n") || "(none)"}`;
 
-  for (let turn = 0; turn < 4; turn++) {
-    const response = await client.beta.messages.create({
-      model: "claude-opus-5-5",
-      max_tokens: 16000,
-      betas: ["server-side-fallback-2026-07-01"],
-      fallbacks: "default",
-      output_config: { effort: "medium" },
-      system: systemPrompt(),
-      tools: [{ type: "web_search_20260209", name: "web_search", max_uses: 6, allowed_domains: allowed }, SUBMIT],
-      messages,
-    });
-    if (response.stop_reason === "refusal") throw new Error("Claude declined to write this draft. Try different instructions.");
+// Rewrites the draft from Frances's spoken or typed notes. Keeps the format,
+// the rules and every sourced number; it doesn't research new facts.
+export async function reviseDraft(p: Problem, current: CurrentDraft, instructions: string): Promise<GeneratedDraft> {
+  const allowed = allowedFor(p);
+  const brief = `Here is the current draft of this week's email.\n\n${draftText(current)}\n\nFrances recorded these notes about what to change. They may be a rough voice transcript, so work out what she means and ignore filler words:\n"""${instructions}"""\n\nMake a new version that applies her notes. Keep the same structure (headline, sections, "The number"), the same rules, and the existing sources. Don't add any new numbers or facts unless they're already in the sources above; if her notes ask for a number you can't support, leave it out and say so in writer_notes. Return the full new version with submit_draft, including the sources you kept.`;
+  const { input } = await runClaude({ system: systemPrompt(), brief, tool: SUBMIT, allowed, searches: 0, knownUrls: [] });
+  // No searching here, so the only allowed citations are the ones the draft already had.
+  return toDraft(input as RawDraft, new Set(current.sources.map((s) => s.url)), allowed);
+}
 
-    for (const block of response.content) {
-      if (block.type === "web_search_tool_result" && Array.isArray(block.content)) {
-        for (const r of block.content) if (r.type === "web_search_result") seenUrls.add(r.url);
-      }
-    }
-    const submit = response.content.find((b): b is Anthropic.Beta.BetaToolUseBlock => b.type === "tool_use" && b.name === "submit_draft");
-    if (submit) {
-      const d = submit.input as {
-        subject: string; alt_subjects: string[]; preheader: string; body_html: string;
-        sources: { label: string; url: string; used_for: string }[]; meta_description: string; keywords: string[]; writer_notes: string;
-      };
-      const okHost = (u: string) => allowed.some((dom) => hostname(u) === dom || hostname(u).endsWith(`.${dom}`));
-      const kept = d.sources.filter((s) => seenUrls.has(s.url) && okHost(s.url));
-      return {
-        subject: d.subject.startsWith("Pack Leader:") ? d.subject : `Pack Leader: ${d.subject}`,
-        altSubjects: d.alt_subjects.slice(0, 3),
-        preheader: d.preheader,
-        bodyHtml: d.body_html,
-        sources: kept.map((s) => ({ label: `${s.label} (supports: ${s.used_for})`, url: s.url })),
-        metaDescription: d.meta_description,
-        keywords: d.keywords,
-        writerNotes: d.writer_notes,
-        droppedSources: d.sources.length - kept.length,
-      };
-    }
-    if (response.stop_reason === "pause_turn") {
-      messages.push({ role: "assistant", content: response.content });
-      continue;
-    }
-    // Finished without submitting: ask once more for the draft.
-    messages.push({ role: "assistant", content: response.content });
-    messages.push({ role: "user", content: "Please call submit_draft now with the finished draft." });
-  }
-  throw new Error("Claude didn’t finish the draft. Try again.");
+export type StatCheck = { claim: string; status: "confirmed" | "corrected" | "removed"; note: string; url: string };
+
+const VERIFY = {
+  name: "submit_verified",
+  description: "Submit the fact-check results and the verified version of the email. Call once, at the end.",
+  strict: true as const,
+  input_schema: {
+    type: "object" as const,
+    additionalProperties: false,
+    required: ["checks", "draft"],
+    properties: {
+      checks: {
+        type: "array",
+        description: "One entry per number, statistic or factual claim in the email.",
+        items: {
+          type: "object",
+          additionalProperties: false,
+          required: ["claim", "status", "note", "url"],
+          properties: {
+            claim: { type: "string", description: "The claim as it appeared in the draft." },
+            status: { type: "string", enum: ["confirmed", "corrected", "removed"] },
+            note: { type: "string", description: "What the source actually says, or why it was corrected or removed. One sentence." },
+            url: { type: "string", description: "The exact source URL you read that confirms it (or the corrected figure). Empty if removed." },
+          },
+        },
+      },
+      draft: SUBMIT.input_schema,
+    },
+  },
+};
+
+// Checks every number in the draft against primary sources and returns a
+// version in the same format with only verified numbers.
+export async function verifyDraft(p: Problem, current: CurrentDraft): Promise<{ draft: GeneratedDraft; checks: StatCheck[] }> {
+  const allowed = allowedFor(p);
+  const brief = `Fact-check this email draft before it goes to the approver.\n\n${draftText(current)}\n\nFor every number, statistic and factual claim:\n1. Search the allowed primary sources (start with the URLs listed) and find where it comes from.\n2. Mark it confirmed if a source you read says exactly that, corrected if a source gives a different figure (use the source's figure), or removed if you can't find a primary source for it.\n3. Check it's described for the right group (e.g. "US vet clinics", not "all pet businesses") and isn't out of date.\n\nThen return the draft again in exactly the same format and wording, changing only what the checks require (corrected figures swapped in, removed claims taken out with the sentence smoothed over). Sources must be only URLs you read that support a claim in the final email.`;
+  const { input, seenUrls } = await runClaude({ system: systemPrompt(), brief, tool: VERIFY, allowed, searches: 8, knownUrls: [] });
+  const out = input as { checks: StatCheck[]; draft: RawDraft };
+  const checks = out.checks.map((c) => ({ ...c, url: c.url && seenUrls.has(c.url) && okHost(allowed, c.url) ? c.url : "" }));
+  // A "confirmed" claim with no checked link isn't confirmed.
+  for (const c of checks) if (c.status !== "removed" && !c.url) c.note = `${c.note} (No checked link came back for this; open the sources to confirm.)`;
+  return { draft: toDraft(out.draft, seenUrls, allowed), checks };
 }

@@ -153,7 +153,38 @@ export type TrendCheck = {
 // Claude's rating of the subject line (lib/ai-rating.ts).
 export type SubjectRating = { score: number; reason: string; forTitle: string; ratedAt: string };
 
+// The finished email drafted for an idea, before it becomes a numbered issue.
+// It moves through: written → adjusted (optional) → statistics verified →
+// approved by Frances (an issue is created and sent to Growth Impact Group).
+export type DraftVersion = {
+  subject: string;
+  altSubjects: string[];
+  preheader: string;
+  openingLine: string;
+  bodyHtml: string; // main body only; the fixed lines are added around it
+  sources: Reference[];
+  metaDescription: string;
+  keywords: string[];
+  writerNotes: string;
+  kind: "written" | "adjusted" | "verified";
+  note?: string; // the adjustment notes, for "adjusted"
+  tone: string;
+  at: string;
+  by: string;
+};
+
+export type StatCheckResult = { claim: string; status: "confirmed" | "corrected" | "removed"; note: string; url: string };
+
+export type IdeaDraft = {
+  versions: DraftVersion[]; // oldest first; the last one is current
+  checks?: StatCheckResult[]; // from the latest "Check and verify statistics"
+  approvedBy?: string; // Frances's approval; set when the issue is created
+  approvedAt?: string;
+  issueId?: string;
+};
+
 export type Problem = TopicContext & {
+  draft?: IdeaDraft;
   trend?: TrendCheck;
   aiRating?: SubjectRating;
   id: string;

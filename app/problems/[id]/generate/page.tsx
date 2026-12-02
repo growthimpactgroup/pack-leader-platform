@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
 import { PendingButton } from "@/app/pending-button";
-import { generateDraftFromProblem } from "@/app/problem-actions";
+import { writeIdeaDraft } from "@/app/idea-draft-actions";
 import { ErrorBox } from "@/app/ui";
 import { currentUser } from "@/lib/auth";
 import { TONES, TRUSTED_DOMAINS, generatorConfigured, suggestTones } from "@/lib/generate-draft";
@@ -33,13 +33,13 @@ export default async function GeneratePage({ params, searchParams }: PageProps<"
         ← Subject line and content ideas
       </Link>
       <div>
-        <h1 className="text-[2rem] font-bold leading-tight tracking-tight">Generate a draft</h1>
+        <h1 className="text-[2rem] font-bold leading-tight tracking-tight">Write the full email</h1>
         <p className="mt-2 text-xl">
           <span className="font-bold text-slate-500">Subject line:</span> <span className="font-bold">{p.title}</span>
         </p>
         <p className="mt-2 text-base text-slate-700">
-          Claude researches this idea on trusted primary sources only, writes the email body, and lists every source it used so you can check
-          them. You’ll land on the new draft to edit before it goes for review.
+          Claude researches this idea on trusted primary sources only, writes the whole email start to finish, and lists every source it used.
+          You’ll go back to the idea to read it, make adjustments, and verify the statistics.
         </p>
       </div>
 
@@ -51,8 +51,9 @@ export default async function GeneratePage({ params, searchParams }: PageProps<"
         </div>
       )}
 
-      <form action={generateDraftFromProblem} className="card space-y-6">
+      <form action={writeIdeaDraft} className="card space-y-6">
         <input type="hidden" name="id" value={p.id} />
+        <input type="hidden" name="from" value="generate" />
 
         <fieldset className="space-y-3">
           <legend className="text-lg font-bold">What tone should it have?</legend>
@@ -98,7 +99,7 @@ export default async function GeneratePage({ params, searchParams }: PageProps<"
         </details>
 
         <PendingButton className="btn-primary px-6 py-3 text-base" pendingText="Researching trusted sources and writing your draft. This usually takes 1–2 minutes; keep this page open.">
-          Generate draft
+          Write the full email
         </PendingButton>
         <p className="text-sm text-slate-500">Each draft costs roughly a few cents to a quarter in Claude usage and web searches, billed to GIG’s Anthropic account.</p>
       </form>
