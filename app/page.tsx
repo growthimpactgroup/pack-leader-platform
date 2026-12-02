@@ -2,6 +2,7 @@ import { cookies } from "next/headers";
 import Link from "next/link";
 import { decide } from "./actions";
 import { Countdown } from "./countdown";
+import { EmailPreviewButton } from "./email-preview";
 import { TimezonePicker } from "./timezone-picker";
 import { describeIssue } from "@/lib/describe";
 import { bodyHtml, marginPx } from "@/lib/richtext";
@@ -212,12 +213,11 @@ function Tab({ href, active, label, count, dot, activeClass }: { href: string; a
 
 function IssueCard({ issue, showStage }: { issue: Issue; showStage: boolean }) {
   return (
-    <Link
-      href={`/issues/${issue.id}`}
-      className={`block rounded-lg border border-l-4 border-slate-200 bg-white p-4 text-sm shadow-sm transition hover:shadow-md ${STAGE_THEME[issue.stage].border}`}
-    >
+    <div className={`rounded-lg border border-l-4 border-slate-200 bg-white p-4 text-sm shadow-sm ${STAGE_THEME[issue.stage].border}`}>
       <div className="flex flex-wrap items-center gap-2">
-        <span className="font-bold text-slate-900">Pack Leader #{issue.number}</span>
+        <Link href={`/issues/${issue.id}`} className="font-bold text-slate-900 hover:underline">
+          Pack Leader #{issue.number}
+        </Link>
         {showStage && <StageBadge stage={issue.stage} />}
         <span className="text-sm text-slate-500">Goes out {formatDate(issue.issueDate)}</span>
       </div>
@@ -225,7 +225,53 @@ function IssueCard({ issue, showStage }: { issue: Issue; showStage: boolean }) {
         <span className="font-bold text-slate-500">Subject line:</span> <span className="font-bold text-slate-900">{issue.subject || "No subject line yet"}</span>
       </div>
       <div className="mt-1 text-base text-slate-600">{statusLine(issue)}</div>
-    </Link>
+      <EmailToggle issue={issue} />
+    </div>
+  );
+}
+
+// Opens up to show the email itself: subject, preview text and the whole body,
+// with the inbox-style preview and a link to the full draft.
+function EmailToggle({ issue }: { issue: Issue }) {
+  const html = bodyHtml(issue);
+  const hasBody = !!issue.body.trim() || !!issue.bodyHtml?.replace(/<[^>]+>/g, "").trim();
+  const preview = issue.preheader || issue.body.split("\n").find((l) => l.trim() && !l.trim().startsWith("[")) || "";
+  return (
+    <details className="group mt-3 rounded-lg ring-1 ring-slate-200">
+      <summary className="cursor-pointer list-none px-4 py-2.5 text-base font-semibold text-indigo-700 hover:bg-indigo-50 [&::-webkit-details-marker]:hidden">
+        <span className="inline-block transition group-open:rotate-90">▶</span> <span className="group-open:hidden">Show the email</span>
+        <span className="hidden group-open:inline">Hide the email</span>
+      </summary>
+      <div className="space-y-3 border-t border-slate-200 p-4">
+        <div className="rounded-lg bg-slate-50 px-4 py-3 text-base ring-1 ring-slate-200">
+          <div>
+            <span className="font-bold text-slate-500">From:</span> The Pack Leader by CBI K9
+          </div>
+          <div className="text-lg">
+            <span className="font-bold text-slate-500">Subject:</span> <span className="font-bold">{issue.subject || "No subject line yet"}</span>
+          </div>
+          {preview && (
+            <div className="text-slate-600">
+              <span className="font-bold text-slate-500">Preview:</span> {preview}
+            </div>
+          )}
+        </div>
+        {hasBody ? (
+          <div className="rounded-lg bg-white py-4 ring-1 ring-slate-200" style={{ paddingLeft: marginPx(issue.bodyMargin), paddingRight: marginPx(issue.bodyMargin) }}>
+            {/* Sanitized on save (lib/sanitize.ts); older plain-text bodies are escaped. */}
+            <div className="email-content" dangerouslySetInnerHTML={{ __html: html }} />
+          </div>
+        ) : (
+          <p className="text-base text-slate-500">No email text written yet.</p>
+        )}
+        <div className="flex flex-wrap gap-2">
+          <EmailPreviewButton subject={issue.subject} html={html} margin={issue.bodyMargin} label="Email preview" />
+          <Link href={`/issues/${issue.id}`} className="btn-secondary">
+            Open the draft
+          </Link>
+        </div>
+      </div>
+    </details>
   );
 }
 
@@ -309,6 +355,7 @@ function TodoLists({ user, issues, tab, stage }: { user: User; issues: Issue[]; 
                     {i.stage === "READY_FOR_REVIEW" && i.submittedAt ? ` · waiting since ${formatPacific(new Date(i.submittedAt))}` : null}
                     {i.stage === "READY_FOR_REVIEW" && i.scorecard ? ` · Reviewer: ${i.scorecard.verdict} (${i.scorecard.valueScore}/10)` : null}
                   </p>
+                  <EmailToggle issue={i} />
                 </li>
               );
             })}
